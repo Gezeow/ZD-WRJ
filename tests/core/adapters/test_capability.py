@@ -5,11 +5,17 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+from _sim_collection import linked_sim
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
-from zdwrj.core.adapters.capability import probe_capabilities
+from zdwrj.core.adapters.capability import apply_param_expectations, probe_capabilities
+from zdwrj.core.collect.params import fetch_params
 from zdwrj.core.link.cancel import CancelToken
 from zdwrj.core.link.discovery import Endpoint
+from zdwrj.core.model.enums import Family
+from zdwrj.core.model.params import Param
+from zdwrj.core.model.snapshot import CapabilityItem
 
 _MISSING = "飞控声明存在但无数据，可能断线或掉电"
 
@@ -35,6 +41,33 @@ def test_capability_reads_connection_through_public_f2_methods():
     }
     assert {"telemetry_snapshot", "wait_for_telemetry"} <= accesses
     assert not any(name.startswith("_") for name in accesses)
+
+
+def test_zero_mag_samples_and_configured_gps_without_data():
+    with linked_sim(faults={"no_compass", "gps_missing"}) as (_, conn):
+        vehicle = conn.identify(timeout=1)
+        capability = probe_capabilities(conn, duration=0.48)
+        params = fetch_params(conn, timeout=1).params
+    assert not capability["mag"].can_check and not capability["mag"].expected
+    assert capability["mag"].reason == "磁场数据全为 0，可能未安装或未启用罗盘"
+    apply_param_expectations(capability, params, vehicle.family)
+    assert capability["gps"].expected and not capability["gps"].can_check
+    assert "参数已配置 GPS_TYPE=1，" in capability["gps"].reason
+
+
+@pytest.mark.parametrize("family,settings,expected", [
+    (Family.ardupilot, {"GPS1_TYPE": 2, "COMPASS_ENABLE": 1, "BATT_MONITOR": 0}, {"mag", "gps"}),
+    (Family.px4, {"GPS_1_CONFIG": 0, "BAT1_SOURCE": 0}, {"battery"}),
+    (Family.px4, {"GPS_1_CONFIG": 2, "BAT1_SOURCE": -1}, {"gps"}),
+])
+def test_parameter_expectations_preserve_data_and_passive_context(family, settings, expected):
+    params = {key: Param(key, value) for key, value in settings.items()}
+    capability = {key: CapabilityItem(False, False, "无对应遥测（只听模式）") for key in ("gps", "mag", "battery")}
+    assert apply_param_expectations(capability, params, family) is capability
+    assert {group for group, item in capability.items() if item.expected} == expected
+    for item in capability.values():
+        assert not item.can_check and "只听模式" in item.reason
+    assert all("参数已配置" in capability[name].reason for name in expected)
 
 
 def test_active_probe_requests_exact_rates_and_reports_missing_declared_sensors(

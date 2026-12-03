@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import asdict
+from concurrent.futures import Future
+from dataclasses import asdict, replace
 from enum import StrEnum
 from logging import getLogger
 from math import isfinite
@@ -28,6 +29,8 @@ _HEARTBEAT_INTERVAL_S = 1.0
 _HEARTBEAT_LOSS_S = 3.0
 _VERSION_FALLBACK_S = 2.0
 _CLOSE_TIMEOUT_S = 3.0
+_TARGET_MESSAGES = frozenset({"HEARTBEAT", "AUTOPILOT_VERSION", "SYS_STATUS", "PARAM_VALUE", "LOG_ENTRY"})
+_MAGNETIC_MESSAGES = frozenset({"RAW_IMU", "SCALED_IMU", "SCALED_IMU2", "SCALED_IMU3", "HIGHRES_IMU"})
 
 
 class LinkState(StrEnum):
@@ -57,11 +60,16 @@ class Connection:
         self._lost = False
         self._heartbeat_pending = False
         self._version: dict[str, str | int] | None = None
+        self._identified_vehicle: VehicleInfo | None = None
         self._version_requested = False
         self._version_request_at: float | None = None
         self._fallback_requested = False
         self._adjusted: set[int] = set()
         self._counts: Counter[str] = Counter({"HEARTBEAT": 1})
+        self._magnetic_seen = 0
+        self._magnetic_nonzero = 0
+        self._arm_generation = 0
+        self._log_list_open = False
         self._sensor_masks: tuple[int, int, int] | None = None
         self._condition = Condition()
         self._closing = False
@@ -110,6 +118,103 @@ class Connection:
         with self._condition:
             return self._version.copy() if self._version is not None else None
 
+    @property
+    def vehicle_info(self) -> VehicleInfo | None:
+        """返回最近一次 identify 的识别结果副本，未识别时返回 None。"""
+        with self._condition:
+            return replace(self._identified_vehicle) if self._identified_vehicle is not None else None
+
+    def subscribe(self, callback: Callable[[mav.MAVLink_message], None], msg_type: str | None = None) -> int:
+        """订阅所选飞机的消息，返回订阅编号。msg_type 为空表示订阅所有类型。
+
+        callback 在 I/O 线程执行，须立即返回并把消息视为只读。参数、日志条目和
+        飞控状态只接受选中组件的消息，数传链路也接收本链路调制解调器状态。
+        """
+        def deliver(message: mav.MAVLink_message) -> None:
+            kind = message.get_type()
+            if not self._from_vehicle(message, kind):
+                return
+            if kind in _TARGET_MESSAGES and not self._from_target(message):
+                return
+            if kind != "HEARTBEAT" or _is_aircraft_heartbeat(message.to_dict()):
+                callback(message)
+
+        return self._link.subscribe(deliver, msg_type)
+
+    def unsubscribe(self, sub_id: int) -> None:
+        """取消指定编号的消息订阅。已被 I/O 线程取出的回调可以执行完毕。"""
+        self._link.unsubscribe(sub_id)
+
+    def request_param_list(self, *, cancel: CancelToken | None = None) -> Future[bool]:
+        """将参数列表请求交给 I/O 线程。仅在未解锁且未取消时发送，返回发送结果。"""
+        return self._queue_read(lambda encoder: encoder.param_request_list_send(self._sysid, self._compid), cancel)
+
+    def request_param(self, index: int, *, cancel: CancelToken | None = None) -> Future[bool]:
+        """按飞控原始序号请求一个参数。序号超出协议范围时抛出 ValueError。"""
+        if not 0 <= index <= 0x7FFF:
+            raise ValueError("参数序号必须在 0 至 32767 之间")
+        return self._queue_read(
+            lambda encoder: encoder.param_request_read_send(self._sysid, self._compid, b"", index), cancel,
+        )
+
+    def request_log_list(
+        self, start: int = 0, end: int = 0xFFFF, *, cancel: CancelToken | None = None,
+    ) -> Future[bool]:
+        """按起止日志编号请求日志列表。编号范围无效时抛出 ValueError。"""
+        if not 0 <= start <= end <= 0xFFFF:
+            raise ValueError("日志编号须在 0 至 65535 之间，且起点不超过终点")
+
+        def begin(encoder: mav.MAVLink) -> None:
+            self._log_list_open = True
+            encoder.log_request_list_send(self._sysid, self._compid, start, end)
+
+        return self._queue_read(begin, cancel)
+
+    def end_log_list(self) -> Future[bool]:
+        """结束已发送的日志列表请求。飞控仍未解锁时在 I/O 线程发送一次结束帧。"""
+        def finish(encoder: mav.MAVLink) -> bool:
+            if not self._log_list_open:
+                return False
+            self._log_list_open = False
+            encoder.log_request_end_send(self._sysid, self._compid)
+            return True
+
+        return self._queue_read(finish, None)
+
+    def _queue_read(
+        self, operation: Callable[[mav.MAVLink], bool | None], cancel: CancelToken | None,
+    ) -> Future[bool]:
+        future: Future[bool] = Future()
+        with self._condition:
+            if not self._can_send_read(cancel):
+                future.set_result(False)
+                return future
+            generation = self._arm_generation
+
+            def send(encoder: mav.MAVLink) -> None:
+                if not future.set_running_or_notify_cancel():
+                    return
+                with self._condition:
+                    allowed = generation == self._arm_generation and self._can_send_read(cancel)
+                if not allowed:
+                    future.set_result(False)
+                    return
+                try:
+                    result = operation(encoder)
+                except Exception as error:
+                    future.set_exception(error)
+                    raise
+                else:
+                    future.set_result(result is not False)
+
+            self._link.send(send)
+        return future
+
+    def _can_send_read(self, cancel: CancelToken | None) -> bool:
+        return not (
+            self._armed or self._closing or self._cancel.cancelled or (cancel is not None and cancel.cancelled)
+        )
+
     def on_state(self, callback: Callable[[LinkState, dict[str, object]], None]) -> int:
         """注册状态回调并返回编号，由监视线程通知当前状态和后续变化。
 
@@ -154,6 +259,8 @@ class Connection:
             heartbeat, version = self._heartbeat, self._version
 
         info = vehicle_info(self._endpoint, self._sysid, self._compid, heartbeat, version)
+        with self._condition:
+            self._identified_vehicle = replace(info)
         data = {"heartbeat": heartbeat, "autopilot_version": version, "vehicle": asdict(info)}
         if version is None:
             _logger.info("vehicle_version_unavailable 未收到固件版本，保留心跳识别信息", extra={"data": data})
@@ -193,18 +300,28 @@ class Connection:
         if current_thread() is not self._monitor:
             self._close_done.wait(max(0.0, deadline - monotonic()))
 
+    def _from_target(self, message: mav.MAVLink_message) -> bool:
+        return (message.get_srcSystem(), message.get_srcComponent()) == (self._sysid, self._compid)
+
+    def _from_vehicle(self, message: mav.MAVLink_message, kind: str) -> bool:
+        return kind != "BAD_DATA" and (
+            message.get_srcSystem() == self._sysid or (self._endpoint.low_bandwidth and kind == "RADIO_STATUS")
+        )
+
     def _on_message(self, message: mav.MAVLink_message) -> None:
         kind = message.get_type()
-        from_target = (message.get_srcSystem(), message.get_srcComponent()) == (self._sysid, self._compid)
-        from_system = message.get_srcSystem() == self._sysid
-        from_radio = self._endpoint.low_bandwidth and kind == "RADIO_STATUS"
-        if kind == "BAD_DATA" or not (from_system or from_radio):
+        if not self._from_vehicle(message, kind):
             return
 
         version_data = None
         with self._condition:
             self._counts[kind] += 1
-            if not from_target:
+            if kind in _MAGNETIC_MESSAGES:
+                axes = (message.xmag, message.ymag, message.zmag)
+                if all(isfinite(axis) for axis in axes):
+                    self._magnetic_seen += 1
+                    self._magnetic_nonzero += bool(any(axes))
+            if not self._from_target(message):
                 return
             if kind == "HEARTBEAT" and _is_aircraft_heartbeat(fields := message.to_dict()):
                 self._heartbeat = fields
@@ -212,6 +329,8 @@ class Connection:
                 armed = bool(message.base_mode & mav.MAV_MODE_FLAG_SAFETY_ARMED)
                 arm_changed = armed != self._armed
                 self._armed = armed
+                if arm_changed and armed:
+                    self._arm_generation += 1
                 if not self._closing and self._lost:
                     self._lost = False
                     self._queue_state(LinkState.restored)
@@ -397,6 +516,11 @@ class Connection:
         """返回遥测消息计数副本、可选的传感器三组位掩码和解锁状态。"""
         with self._condition:
             return self._counts.copy(), self._sensor_masks, self._armed
+
+    def magnetic_samples(self) -> tuple[int, int]:
+        """返回收到的有限值磁场样本数以及三轴非全零的样本数。"""
+        with self._condition:
+            return self._magnetic_seen, self._magnetic_nonzero
 
     def wait_for_telemetry(self, duration: float, cancel: CancelToken | None) -> bool:
         """等待 duration 秒的遥测观测期结束。会话关闭或任一令牌取消时返回 False。"""

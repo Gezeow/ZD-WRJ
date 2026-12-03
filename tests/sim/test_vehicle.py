@@ -166,6 +166,10 @@ def test_log_list_and_data_are_deterministic(raw_link) -> None:
     assert all(entry.num_logs == 3 and entry.last_log_num == 3 for entry in entries)
     assert all(entry.size > 0 and entry.time_utc > 0 for entry in entries)
 
+    raw_link.send(lambda encoder: encoder.log_request_list_send(SYSID, COMPID, 3, 3))
+    requested = raw_link.wait("LOG_ENTRY", timeout=2.0)
+    assert requested.id == 3 and requested.last_log_num == 3 and requested.num_logs == 3
+
     raw_link.send(lambda encoder: encoder.log_request_data_send(SYSID, COMPID, 1, 0, 90))
     first = raw_link.wait("LOG_DATA", timeout=2.0)
     assert (first.id, first.ofs, first.count) == (1, 0, 90)

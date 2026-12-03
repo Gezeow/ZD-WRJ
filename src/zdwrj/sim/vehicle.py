@@ -29,7 +29,7 @@ from . import telemetry
 from .faults import FaultSet
 from .firmware import FirmwareIdentity, identity_for
 from .logs import SimLog, build_logs, log_content
-from .params import SimParam, apply_uncalibrated, default_drop_indexes, parameter_table
+from .params import SimParam, apply_uncalibrated, default_drop_indexes, parameter_table, send_param_value
 
 if TYPE_CHECKING:
     from pymavlink.dialects.v20.ardupilotmega import MAVLink
@@ -810,10 +810,7 @@ class SimVehicle:
         return frozenset(index for index in indexes if 0 <= index < count)
 
     def _send_param_value(self, encoder: MAVLink, params: list[SimParam], index: int) -> None:
-        param = params[index]
-        encoder.param_value_send(
-            param.name.encode("ascii"), float(param.value), param.param_type, len(params), index,
-        )
+        send_param_value(encoder, params[index], len(params), index, bytewise=self.family == "px4")
 
     def _send_all_parameters(self, encoder: MAVLink) -> None:
         params = self._parameter_snapshot()
@@ -850,16 +847,14 @@ class SimVehicle:
 
     def _send_log_list(self, encoder: MAVLink, message: mav.MAVLink_message) -> None:
         if not self._logs:
+            encoder.log_entry_send(0, 0, 0, 0, 0)
             return
-        start = max(0, int(message.start))
-        end = min(len(self._logs) - 1, int(message.end))
-        if end < start:
-            return
+        start, end = int(message.start), int(message.end)
         count = len(self._logs)
         last_number = self._logs[-1].number
-        for index in range(start, end + 1):
-            log = self._logs[index]
-            encoder.log_entry_send(log.number, count, last_number, log.time_utc, log.size)
+        for log in self._logs:
+            if start <= log.number <= end:
+                encoder.log_entry_send(log.number, count, last_number, log.time_utc, log.size)
 
     def _send_log_data(self, encoder: MAVLink, message: mav.MAVLink_message) -> None:
         if self._is_armed():

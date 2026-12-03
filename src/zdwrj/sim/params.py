@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
+from ..core.link._param_encoding import integer_wire_value
+
 
 @dataclass(frozen=True, slots=True)
 class SimParam:
@@ -14,6 +16,26 @@ class SimParam:
     name: str
     value: float
     param_type: int = mav.MAV_PARAM_TYPE_REAL32
+
+
+class _BytewiseValue(mav.MAVLink_param_value_message):
+    def __init__(self, param: SimParam, total: int, index: int, encoded: bytes) -> None:
+        super().__init__(param.name.encode("ascii"), 0.0, param.param_type, total, index)
+        self._encoded_integer = encoded
+
+    def pack(self, mav: mav.MAVLink, force_mavlink1: bool = False) -> bytes:
+        # 保留整数的原始位模式，并由方言负责帧头、序号及校验。
+        payload = self.unpacker.pack(0.0, self.param_count, self.param_index, self._param_id_raw, self.param_type)
+        return self._pack(mav, self.crc_extra, self._encoded_integer + payload[4:], force_mavlink1=force_mavlink1)
+
+
+def send_param_value(encoder: mav.MAVLink, param: SimParam, total: int, index: int, *, bytewise: bool) -> None:
+    """按飞控设置编码参数并发送，只有字节编码的整数使用原始位模式。"""
+    encoded = integer_wire_value(param.value, param.param_type) if bytewise else None
+    if encoded is None:
+        encoder.param_value_send(param.name.encode("ascii"), float(param.value), param.param_type, total, index)
+    else:
+        encoder.send(_BytewiseValue(param, total, index, encoded))
 
 
 def _real(name: str, value: float) -> SimParam:

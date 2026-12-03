@@ -121,8 +121,14 @@ class Session:
         capability: Mapping[str, CapabilityItem] | None = None,
     ) -> None:
         """按版本 1 写入飞机识别、原始版本字段、能力和所选端点。文件错误由调用方处理。"""
+        identity_source = "none"
+        if vehicle.uid:
+            identity_source = "uid"
+        elif vehicle.identity and vehicle.identity.startswith("fp-"):
+            identity_source = "fingerprint"
         self.write_json("vehicle.json", asdict(vehicle) | {
             "schema_version": 1,
+            "identity_source": identity_source,
             "link": endpoint.describe() | {"low_bandwidth": endpoint.low_bandwidth},
             "autopilot_version_raw": dict(autopilot_version_raw) if autopilot_version_raw is not None else None,
             "capability": {name: asdict(item) for name, item in (capability or {}).items()},

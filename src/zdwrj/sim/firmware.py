@@ -24,7 +24,6 @@ _CAPABILITIES = (
     | mav.MAV_PROTOCOL_CAPABILITY_PARAM_FLOAT
     | mav.MAV_PROTOCOL_CAPABILITY_MISSION_INT
     | mav.MAV_PROTOCOL_CAPABILITY_COMMAND_INT
-    | mav.MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE
     | mav.MAV_PROTOCOL_CAPABILITY_SET_ATTITUDE_TARGET
     | mav.MAV_PROTOCOL_CAPABILITY_SET_POSITION_TARGET_LOCAL_NED
     | mav.MAV_PROTOCOL_CAPABILITY_MAVLINK2
@@ -77,7 +76,7 @@ def identity_for(family: str, seed: int = 0) -> FirmwareIdentity:
             git_hash="3f2a9c1d",
             board_id=51,
             uid=format(uid_value, "x"),
-            capabilities=_CAPABILITIES,
+            capabilities=_CAPABILITIES | mav.MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_C_CAST,
             # ArduPilot 版本号：主.次.修订依次在第 31～24、23～16、15～8 位，
             # 第 7～0 位为固件类型；4.5.7 的正式版类型为 0。
             flight_sw_version=(4 << 24) | (5 << 16) | (7 << 8),
@@ -99,7 +98,7 @@ def identity_for(family: str, seed: int = 0) -> FirmwareIdentity:
             git_hash=git_hash,
             board_id=53,
             uid=identity_bytes.hex(),
-            capabilities=_CAPABILITIES,
+            capabilities=_CAPABILITIES | mav.MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE,
             # PX4 版本号位布局与 ArduPilot 相同，1.14.3 的类型位为 0。
             flight_sw_version=(1 << 24) | (14 << 16) | (3 << 8),
             # PX4 的 board_version 就是板卡号本身。
