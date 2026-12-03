@@ -2,12 +2,12 @@ import json
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import Empty, Queue
 from threading import Barrier, Event, Thread, current_thread
 from time import monotonic
 from unittest.mock import Mock
 
 import pytest
+from _loopback import LoopbackTransport
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
 from zdwrj.core.link.cancel import CancelToken
@@ -15,47 +15,6 @@ from zdwrj.core.link.codec import MavCodec
 from zdwrj.core.link.iolink import IoLink
 from zdwrj.core.link.tlog import TlogWriter
 from zdwrj.core.link.transport import SerialTransport, Transport, UdpTransport
-
-
-class LoopbackTransport(Transport):
-    def __init__(self, write_limit: int | None = None) -> None:
-        super().__init__()
-        self.incoming: Queue[bytes | Exception] = Queue()
-        self.outgoing: list[bytes] = []
-        self.reader_threads: set[str] = set()
-        self.writer_threads: set[str] = set()
-        self.ready = Event()
-        self.closed = Event()
-        self.close_calls = 0
-        self.write_limit = write_limit
-
-    def open(self) -> None:
-        self.ready.set()
-
-    def read(self, timeout: float) -> bytes:
-        self.reader_threads.add(current_thread().name)
-        try:
-            item = self.incoming.get(timeout=timeout)
-        except Empty:
-            return b""
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    def write(self, data: bytes) -> int:
-        self.writer_threads.add(current_thread().name)
-        sent = len(data) if self.write_limit is None else min(len(data), self.write_limit)
-        if sent:
-            self.outgoing.append(data[:sent])
-        return sent
-
-    def close(self) -> None:
-        self.close_calls += 1
-        self.incoming.put(b"")
-        self.closed.set()
-
-    def describe(self) -> dict[str, object]:
-        return {"type": "loopback"}
 
 
 @pytest.fixture
