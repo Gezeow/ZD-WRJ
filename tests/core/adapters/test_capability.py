@@ -1,3 +1,5 @@
+import ast
+import inspect
 import json
 import logging
 import re
@@ -23,6 +25,16 @@ def _raw_imu():
 def _assert_chinese_reasons(capability):
     for entry in capability.values():
         assert re.search(r"[\u4e00-\u9fff]", entry.reason)
+
+
+def test_capability_reads_connection_through_public_f2_methods():
+    tree = ast.parse(inspect.getsource(probe_capabilities))
+    accesses = {
+        node.attr for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "conn"
+    }
+    assert {"telemetry_snapshot", "wait_for_telemetry"} <= accesses
+    assert not any(name.startswith("_") for name in accesses)
 
 
 def test_active_probe_requests_exact_rates_and_reports_missing_declared_sensors(

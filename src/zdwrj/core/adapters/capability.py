@@ -73,7 +73,7 @@ def probe_capabilities(
     临时消息频率由会话统一恢复。
     """
     started = monotonic()
-    before, _, armed_at_start = conn._telemetry_snapshot()
+    before, _, armed_at_start = conn.telemetry_snapshot()
     if not armed_at_start and duration > 0:
         for msg_id, hz in _REQUEST_RATES.items():
             if cancel is not None and cancel.cancelled:
@@ -81,8 +81,8 @@ def probe_capabilities(
             conn.set_message_rate(msg_id, hz)
 
     remaining = duration - (monotonic() - started)
-    complete = conn._wait_for_telemetry(remaining, cancel)
-    after, sensor_masks, armed_at_end = conn._telemetry_snapshot()
+    complete = conn.wait_for_telemetry(remaining, cancel)
+    after, sensor_masks, armed_at_end = conn.telemetry_snapshot()
     elapsed = monotonic() - started
     passive = armed_at_start or armed_at_end
     counts = after - before

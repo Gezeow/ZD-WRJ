@@ -389,11 +389,17 @@ class Connection:
                     self._queue_state(LinkState.closed)
                     self._close_done.set()
 
-    def _telemetry_snapshot(self) -> tuple[Counter[str], tuple[int, int, int] | None, bool]:
+    def stats(self) -> dict[str, object]:
+        """返回这条链路的收发统计快照，可直接序列化为 JSON。"""
+        return self._link.stats()
+
+    def telemetry_snapshot(self) -> tuple[Counter[str], tuple[int, int, int] | None, bool]:
+        """返回遥测消息计数副本、可选的传感器三组位掩码和解锁状态。"""
         with self._condition:
             return self._counts.copy(), self._sensor_masks, self._armed
 
-    def _wait_for_telemetry(self, duration: float, cancel: CancelToken | None) -> bool:
+    def wait_for_telemetry(self, duration: float, cancel: CancelToken | None) -> bool:
+        """等待 duration 秒的遥测观测期结束。会话关闭或任一令牌取消时返回 False。"""
         deadline = monotonic() + max(0.0, duration)
         with self._condition:
             while not self._closing and not self._cancel.cancelled and (cancel is None or not cancel.cancelled):
