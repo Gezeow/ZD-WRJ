@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 gui = ["PySide6==6.12.1", "pyqtgraph==0.14.0"]
 dev = ["pytest>=8.3,<10", "pytest-timeout>=2.3,<3"]
+build = ["pyinstaller==6.22.3"]
 
 [project.scripts]
 zdwrj = "zdwrj.cli.main:main"

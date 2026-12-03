@@ -1,0 +1,79 @@
+name: Build installer
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'installer/**'
+      - 'src/zdwrj/app/**'
+      - 'src/zdwrj/update/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-installer:
+    name: Windows 安装包（构建产物，不发布）
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install build dependencies
+        run: python -m pip install -e ".[dev,gui,build]"
+      - name: Check dependencies
+        run: python -m pip check
+      - name: Read version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (python -c "from zdwrj.version import __version__; print(__version__)").Trim()
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Build application with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean installer/zdwrj.spec
+      - name: Build installer with Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 先使用系统已安装的 Inno Setup；没有时安装固定版本 6.7.1。
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          )
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            $installerPath = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.1.exe'
+            Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe' -OutFile $installerPath -UseBasicParsing
+            Start-Process -FilePath $installerPath -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait
+            $iscc = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw '未找到 Inno Setup 编译器 ISCC.exe' }
+          $languages = Join-Path (Split-Path -Parent $iscc) 'Languages'
+          New-Item -ItemType Directory -Force -Path $languages | Out-Null
+          Copy-Item 'installer\ChineseSimplified.isl' (Join-Path $languages 'ChineseSimplified.isl') -Force
+          Write-Output "使用 Inno Setup 编译器：$iscc"
+          & $iscc "/DAppVersion=$env:APP_VERSION" 'installer\zdwrj.iss'
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败（退出码 $LASTEXITCODE）" }
+          $setup = "installer\Output\ZD-WRJ-Setup-$env:APP_VERSION.exe"
+          if (-not (Test-Path $setup)) { throw "未生成安装包：$setup" }
+          Write-Output "安装包：$setup"
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ZD-WRJ-Setup
+          path: installer/Output/ZD-WRJ-Setup-*.exe
+          retention-days: 7

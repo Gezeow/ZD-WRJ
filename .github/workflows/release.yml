@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 校验、打包、安装测试并发布
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install build dependencies
+        run: python -m pip install -e ".[dev,gui,build]"
+      - name: Validate tag, version and release notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "标签格式不是 v<主>.<次>.<修订>：$tag" }
+          $version = $tag.Substring(1)
+          $projectVersion = (python -c "from zdwrj.version import __version__; print(__version__)").Trim()
+          if ($projectVersion -ne $version) {
+            throw "标签 $tag 与 src/zdwrj/version.py 的 $projectVersion 不一致"
+          }
+          $notes = "docs/发布说明/v$version.md"
+          if (-not (Test-Path $notes)) { throw "缺少发布说明：$notes" }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_NOTES=$notes" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "版本 $version 校验通过"
+
+      - name: Check dependencies
+        run: python -m pip check
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Build application with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean installer/zdwrj.spec
+      - name: Build installer with Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 先使用系统已安装的 Inno Setup；没有时安装固定版本 6.7.1。
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          )
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            $installerPath = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.1.exe'
+            Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe' -OutFile $installerPath -UseBasicParsing
+            Start-Process -FilePath $installerPath -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait
+            $iscc = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw '未找到 Inno Setup 编译器 ISCC.exe' }
+          $languages = Join-Path (Split-Path -Parent $iscc) 'Languages'
+          New-Item -ItemType Directory -Force -Path $languages | Out-Null
+          Copy-Item 'installer\ChineseSimplified.isl' (Join-Path $languages 'ChineseSimplified.isl') -Force
+          Write-Output "使用 Inno Setup 编译器：$iscc"
+          & $iscc "/DAppVersion=$env:APP_VERSION" 'installer\zdwrj.iss'
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败（退出码 $LASTEXITCODE）" }
+          $setup = "installer\Output\ZD-WRJ-Setup-$env:APP_VERSION.exe"
+          if (-not (Test-Path $setup)) { throw "未生成安装包：$setup" }
+          Write-Output "安装包：$setup"
+
+      - name: Install test (silent install, startup check, uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path "installer\Output\ZD-WRJ-Setup-$env:APP_VERSION.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP 'zdwrj-test-install\ZD-WRJ'
+          Remove-Item -Recurse -Force (Split-Path -Parent $installDir) -ErrorAction SilentlyContinue
+          $install = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=`"$installDir`"" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "安装失败，退出码 $($install.ExitCode)" }
+          $exe = Join-Path $installDir 'ZD-WRJ.exe'
+          if (-not (Test-Path $exe)) { throw "安装目录缺少 ZD-WRJ.exe：$installDir" }
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:ZDWRJ_DATA_DIR = Join-Path $env:RUNNER_TEMP 'zdwrj-test-data'
+          $watch = [System.Diagnostics.Stopwatch]::StartNew()
+          $check = Start-Process -FilePath $exe -ArgumentList '--startup-check' -Wait -PassThru
+          $watch.Stop()
+          if ($check.ExitCode -ne 0) { throw "启动自检失败，退出码 $($check.ExitCode)" }
+          if ($watch.Elapsed.TotalSeconds -gt 10) { throw "启动自检超过 10 秒" }
+          Write-Output "启动自检通过，用时 $([Math]::Round($watch.Elapsed.TotalSeconds, 2)) 秒"
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          if (-not (Test-Path $uninstaller)) { throw '缺少卸载程序 unins000.exe' }
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "卸载失败，退出码 $($uninstall.ExitCode)" }
+          Start-Sleep -Milliseconds 500
+          if (Test-Path $exe) { throw '卸载后程序文件仍然存在' }
+          Write-Output '安装、启动、卸载测试通过'
+
+      - name: Generate checksum and latest.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path "installer\Output\ZD-WRJ-Setup-$env:APP_VERSION.exe").Path
+          $installerName = Split-Path $setup -Leaf
+          $sha256 = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item $setup).Length
+          $shaPath = "$setup.sha256"
+          Set-Content -Path $shaPath -Value "$sha256  $installerName" -Encoding ascii -NoNewline
+          $notes = Get-Content -Path $env:RELEASE_NOTES -Raw -Encoding utf8
+          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:APP_VERSION"
+          $latest = [ordered]@{
+            version = $env:APP_VERSION
+            notes = $notes
+            installer = $installerName
+            installer_url = "$baseUrl/$installerName"
+            sha256 = $sha256
+            size = [long]$size
+            min_direct_upgrade = '0.1.0'
+          } | ConvertTo-Json -Depth 5
+          $latestPath = Join-Path $env:RUNNER_TEMP 'latest.json'
+          [System.IO.File]::WriteAllText($latestPath, $latest, [System.Text.UTF8Encoding]::new($false))
+          "SETUP_PATH=$setup" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SHA256_PATH=$shaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LATEST_JSON=$latestPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "SHA256：$sha256；大小：$size 字节"
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Output "Release $tag 已存在，覆盖上传资产"
+            gh release upload $tag "$env:SETUP_PATH" "$env:SHA256_PATH" "$env:LATEST_JSON" --clobber
+            if ($LASTEXITCODE -ne 0) { throw '上传发布资产失败' }
+          } else {
+            gh release create $tag "$env:SETUP_PATH" "$env:SHA256_PATH" "$env:LATEST_JSON" --verify-tag --title "ZD-WRJ $tag" --notes-file $env:RELEASE_NOTES --latest
+            if ($LASTEXITCODE -ne 0) { throw '创建 GitHub Release 失败' }
+          }
+          Write-Output "已发布 $tag"
