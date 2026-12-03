@@ -1,5 +1,7 @@
 # ZD-WRJ 无人机诊断
 
+[![CI](https://github.com/Gezeow/ZD-WRJ/actions/workflows/ci.yml/badge.svg)](https://github.com/Gezeow/ZD-WRJ/actions/workflows/ci.yml)
+
 通过 USB 或 WiFi 连接无人机，自动判断飞机哪里出了问题、依据是什么、该怎么修。
 
 - 支持 ArduPilot（4.3+）、PX4（1.13+）及其衍生固件
