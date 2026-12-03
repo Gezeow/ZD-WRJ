@@ -1,0 +1,12 @@
+ardupilot:
+  fs.ekf_thresh: [FS_EKF_THRESH]
+  motor.spin_arm: [MOT_SPIN_ARM]
+  frame.class: [FRAME_CLASS]
+  gps.type: [GPS_TYPE, GPS1_TYPE]
+  batt.monitor: [BATT_MONITOR]
+  log.disarmed: [LOG_DISARMED]
+px4:
+  frame.class: [CA_AIRFRAME]
+  gps.type: [GPS_1_CONFIG]
+  batt.monitor: [BAT1_SOURCE]
+  log.disarmed: [SDLOG_MODE]

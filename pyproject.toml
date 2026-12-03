@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77,<85"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zdwrj"
+description = "ArduPilot、PX4 无人机诊断"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+dynamic = ["version"]
+dependencies = [
+    "pymavlink==2.4.50",
+    "pyserial==3.5",
+    "numpy==2.5.5",
+    "PyYAML==6.0.2",
+    "truststore==0.10.5; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6==6.12.1", "pyqtgraph==0.14.0"]
+dev = ["pytest>=8.3,<10", "pytest-timeout>=2.3,<3"]
+
+[project.scripts]
+zdwrj = "zdwrj.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "zdwrj.version.__version__"}
+
+[tool.setuptools.package-data]
+"zdwrj.rules" = ["*.yaml"]
+"zdwrj.profiles" = ["*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 60
+
